@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quadctl"
+version = "0.1.0"
+description = "Quadcopter flight control in MuJoCo: cascaded PID vs LQR vs MPC on the Skydio X2, with ESKF state estimation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Aron0709" }]
+dependencies = [
+    "mujoco>=3.2",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "osqp>=1.0",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+media = ["imageio>=2.31", "pillow>=10"]
+dev = ["pytest>=8", "mypy>=1.8", "ruff>=0.4"]
+
+[project.scripts]
+quadctl-experiments = "quadctl.experiments:main"
+quadctl-render = "quadctl.render:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+quadctl = ["assets/skydio_x2/*", "assets/skydio_x2/assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 130
+target-version = "py310"
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E402", "B905"]
