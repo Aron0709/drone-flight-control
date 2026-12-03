@@ -26,12 +26,32 @@ def model_dir() -> Path:
     return Path(str(resources.files("quadctl") / "assets" / "skydio_x2"))
 
 
-def build_model(timestep: float = 0.005, motor_tau: float = 0.02) -> mujoco.MjModel:
+@dataclass(frozen=True)
+class Pillar:
+    """Vertical cylindrical obstacle standing on the floor."""
+
+    x: float
+    y: float
+    radius: float = 0.15
+    height: float = 3.0
+
+
+def build_model(
+    timestep: float = 0.005,
+    motor_tau: float = 0.02,
+    yaw_damping: float = 0.0,
+    pillars: tuple[Pillar, ...] = (),
+) -> mujoco.MjModel:
     """Compile the X2 scene.
 
     Args:
         timestep: physics step [s]. Menagerie uses 0.01; we use 0.005 (200 Hz control).
         motor_tau: first-order rotor thrust time constant [s]; 0 keeps ideal motors.
+        yaw_damping: linear aerodynamic yaw damping [N m s/rad] on the body-z angular
+            velocity.  MuJoCo's inertia-box drag gives almost none, so a quad that loses a
+            rotor would spin up without bound; real rotors produce a strong yaw drag torque
+            when the airframe spins.  Default 0 keeps the original Menagerie dynamics.
+        pillars: optional obstacles (collidable cylinders) for cluttered-space scenarios.
     """
     spec = mujoco.MjSpec.from_file(str(model_dir() / "scene.xml"))
     spec.option.timestep = timestep
@@ -40,8 +60,18 @@ def build_model(timestep: float = 0.005, motor_tau: float = 0.02) -> mujoco.MjMo
             act.dyntype = mujoco.mjtDyn.mjDYN_FILTEREXACT
             act.dynprm[0] = motor_tau
             act.actlimited = mujoco.mjtLimited.mjLIMITED_FALSE
-    # Make the Menagerie "track" camera a bit wider for videos.
-    return spec.compile()
+    for i, pl in enumerate(pillars):
+        g = spec.worldbody.add_geom()
+        g.name = f"pillar{i}"
+        g.type = mujoco.mjtGeom.mjGEOM_CYLINDER
+        g.size = [pl.radius, pl.height / 2, 0.0]
+        g.pos = [pl.x, pl.y, pl.height / 2]
+        g.rgba = [0.75, 0.55, 0.35, 1.0]
+    model = spec.compile()
+    if yaw_damping > 0:
+        # free-joint angular dofs are expressed in the body frame: dof 5 is body-z
+        model.dof_damping[5] = yaw_damping
+    return model
 
 
 @dataclass(frozen=True)
@@ -116,8 +146,17 @@ class Gust:
 class QuadSim:
     """Thin stateful wrapper: set state, apply rotor commands + disturbances, step."""
 
-    def __init__(self, timestep: float = 0.005, motor_tau: float = 0.02) -> None:
-        self.model = build_model(timestep, motor_tau)
+    def __init__(
+        self,
+        timestep: float = 0.005,
+        motor_tau: float = 0.02,
+        yaw_damping: float = 0.0,
+        pillars: tuple[Pillar, ...] = (),
+    ) -> None:
+        self.model = build_model(timestep, motor_tau, yaw_damping, pillars)
+        self.pillars = pillars
+        self.pillar_geoms = {self.model.geom(f"pillar{i}").id for i in range(len(pillars))}
+        self.failed_rotors: set[int] = set()
         self.data = mujoco.MjData(self.model)
         self.body_id = self.model.body("x2").id
         self._nominal_mass = float(self.model.body_mass[self.body_id])
@@ -140,7 +179,21 @@ class QuadSim:
         self.model.body_mass[self.body_id] = self._nominal_mass * scale
         self.model.body_inertia[self.body_id] = self._nominal_inertia * scale
 
+    def fail_rotor(self, i: int) -> None:
+        """Rotor ``i`` stops producing thrust (its command is forced to 0; thrust decays with the motor lag)."""
+        self.failed_rotors.add(i)
+
+    def hit_obstacle(self) -> bool:
+        """True if any contact involves one of the pillars."""
+        d = self.data
+        for k in range(d.ncon):
+            c = d.contact[k]
+            if c.geom1 in self.pillar_geoms or c.geom2 in self.pillar_geoms:
+                return True
+        return False
+
     def reset(self, pos: Array | None = None, yaw: float = 0.0) -> None:
+        self.failed_rotors = set()
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[:3] = np.array([0.0, 0.0, 1.0]) if pos is None else pos
         self.data.qpos[3:7] = [np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)]
@@ -172,5 +225,7 @@ class QuadSim:
     def step(self, rotor_cmd: Array) -> None:
         lo, hi = self.nominal.f_min, self.nominal.f_max
         self.data.ctrl[:] = np.clip(rotor_cmd, lo, hi)
+        for i in self.failed_rotors:
+            self.data.ctrl[i] = 0.0
         self.data.xfrc_applied[self.body_id, :3] = self.external_force(self.t)
         mujoco.mj_step(self.model, self.data)

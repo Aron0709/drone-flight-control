@@ -1,6 +1,6 @@
 # quadctl: quadcopter flight control in MuJoCo (PID vs LQR vs MPC)
 
-**A Skydio X2 quadrotor in MuJoCo, flown by three controllers I wrote from scratch: cascaded PID, LQR with integral action, and a linear MPC with preview and rotor-limit constraints. Each one is fed by an error-state EKF and tested against gusts, payload changes and mass errors.**
+**A Skydio X2 quadrotor in MuJoCo, flown by three controllers I wrote from scratch: cascaded PID, LQR with integral action, and a linear MPC with preview and rotor-limit constraints. Each one is fed by an error-state EKF and tested against gusts, payload changes and mass errors. When a rotor dies mid-flight, a gyro-residual detector and a "relaxed hover" controller keep the drone flying on three rotors ([jump to the rotor-failure section](#edge-case-a-rotor-dies-mid-flight)).**
 
 ![MPC flying a figure-8 with a 6 N side gust (red arrow)](media/figure8.gif)
 
@@ -42,6 +42,97 @@ All numbers come from `python -m quadctl.experiments` and are stored in [`result
 | ![step](media/step_response.png) | ![figure8](media/figure8_tracking.png) |
 | **Gust + payload** | **Mass mismatch** |
 | ![gust](media/disturbance_rejection.png) | ![mass](media/mass_robustness.png) |
+
+---
+
+## Edge case: a rotor dies mid-flight
+
+![Rotor 1 fails at t = 5 s in a pillar slalom: the cascaded PID flips and crashes, the fault-tolerant controller detects the failure, gives up yaw, and finishes the slalom and lands](media/rotor_failure.gif)
+
+*Same flight, same failure (rotor 1 stops at t = 5 s, red dot). Left: the cascaded PID flips 0.75 s after the failure. Right: the detector isolates rotor 1 after 50 ms, the controller switches to "relaxed hover" (the airframe settles into a ~9.5 rad/s spin about a near-vertical axis), drifts up to 1.4 m from the path while the spin builds up, threads between two pillars, re-joins the path and lands at 0.40 m/s.*
+
+### The problem
+With one rotor gone, the remaining three cannot make zero roll torque, zero pitch torque, zero yaw torque *and* lift at the same time. On the X2 with rotor 1 dead, balancing roll and pitch forces rotor 3 to 0 N and leaves a 0.26 N·m yaw torque that nothing can cancel. Every controller above assumes full attitude control, so all of them flip over. In the sweep below the PID flipped in **72/72** runs and the LQR in 51/72. The other 21 LQR runs hit a pillar while tumbling.
+
+### Approach ([`fault.py`](src/quadctl/fault.py))
+1. **Detection and isolation from the gyro.** The detector predicts the body angular acceleration from the commanded thrusts (through the 20 ms motor model) and compares it with the differentiated gyro (with 0.005 rad/s white noise). A dead rotor *i* leaves a residual along a known direction, $-J^{-1}M_{:,i}\,f_i$. A least-squares fit per rotor gives a thrust-loss estimate. A fault is declared when the best-fitting rotor has lost > 50 % of its thrust (and > 1 N) for 4 consecutive samples (20 ms).
+2. **Relaxed hover (Mueller & D'Andrea 2014).** Yaw is given up. The body spins at a constant rate about a body-fixed primary axis $\mathbf n$, so the time-averaged thrust points along $\mathbf n$. Steering $\mathbf n$ in the world then steers the vehicle, just like tilting a normal quad. The equilibrium (axis, spin rate, three thrusts) is solved numerically from the model's own inertia (including its product of inertia) and allocation matrix. The design choice is that the rotor opposite the dead one carries 30 % of its neighbours' thrust:
+
+   | dead rotor | primary axis tilt from body z | spin rate | thrusts [N] |
+   |---|---|---|---|
+   | 1 / 2 | 3.8° | ±11.6 rad/s | 0 / 5.66 / 1.70 / 5.66 (and mirrored) |
+   | 3 / 4 | 7.8° | ±15.2 rad/s | 1.71 / 5.70 / 0 / 5.70 (and mirrored) |
+
+   The trim is checked against `mj_forward` in the tests: the angular acceleration is below 1e-3 rad/s².
+3. **Reduced-attitude LQR.** State: body rates, the two tilt components of $\mathbf h = R^\top\mathbf d$ (the desired thrust direction seen from the body), and the three rotor thrusts. Inputs are restricted to the 2-D subspace that keeps the collective unchanged. The model is linearised numerically about the equilibrium, discretised at 200 Hz, and solved with DARE.
+4. **Gain scheduling on spin.** Right after the failure the body isn't spinning yet, so the gyroscopic coupling that the equilibrium relies on is missing. Gains are computed at 0, 25, …, 125 % of the trim spin and interpolated on the measured spin.
+5. **Position loop.** A world-frame PID (tilt-limited to 45°) produces the desired thrust direction $\mathbf d$ and the collective. At the switch it inherits the PID's integrator, which matters in wind (see below).
+6. **Collective-preserving allocation.** Thrusts are projected onto the box $[0, 13]$ N *with the commanded sum held fixed* (bisection on a common shift). Plain clipping silently adds thrust (see "What failed").
+
+**Plant change, stated up front:** MuJoCo's inertia-box fluid model gives a spinning X2 almost no yaw drag. A constant 0.15 N·m yaw torque was still spinning it up at 16 rad/s after 7.5 s, so the relaxed-hover equilibrium wouldn't exist. Real rotors produce a strong yaw drag torque when the airframe spins. For the rotor-failure experiments I add linear yaw damping, $c = 0.015$ N·m·s/rad, on the body-z joint DoF (`QuadSim(yaw_damping=...)`). Everything else in this README uses the unmodified model. The spin rates above depend directly on this number.
+
+### Scenario and evaluation ([`fault_experiments.py`](src/quadctl/fault_experiments.py))
+A spline slalom through 10 pillars (r = 0.15 m) at 1 m/s and 1.5 m altitude, then hover and land at 0.4 m/s. Along the reference, the rotor tips pass within **0.67 m** of the nearest pillar surface. The scenario follows the rotor-failure-in-clutter setting referenced in arXiv:2510.11306. I did not reproduce that paper's method or compare against its numbers.
+
+- **Sweep:** 4 rotors × 6 failure times (t = 3.0 … 10.5 s, i.e. all along the slalom) × 3 seeds = **72 runs** per controller. The seeds only change the gyro noise and a 3 cm start offset, so they are near-duplicates. The real variation is which rotor fails and where.
+- **Success:** the vehicle lands at the end with touchdown speed < 1 m/s. It must never touch a pillar (MuJoCo contact), the floor before the landing phase, or exceed 80° of tilt.
+- **Sensing:** controllers get the true state. The detector sees a noisy gyro.
+
+All numbers come from `python -m quadctl.fault_experiments` and are stored in [`results/fault_metrics.json`](results/fault_metrics.json).
+
+| Scenario (72 runs each: 4 rotors × 6 failure times × 3 seeds) | Cascaded PID | LQR + I | **Fault-tolerant** |
+|---|---|---|---|
+| Pillar slalom, 1.5 m altitude: **landed safely** | 0/72 (72 flips) | 0/72 (51 flips, 21 pillar hits while tumbling) | **42/72 (58 %)**, 30 pillar hits |
+| Same path, no pillars: landed safely | – | – | **72/72** |
+| Slalom + 1.5 N steady wind + 4 N gust 0.5 s after the failure (stretch) | 0/72 | – | 39/72 (54 %), 33 pillar hits |
+| Slalom at 0.6 m above the floor (stretch) | 0/72 (72 ground strikes) | – | 42/72, **0 ground strikes** (altitude loss median 0.26 m, max 0.31 m) |
+| Detection delay (failure → isolated), median [min–max] | – | – | **50 ms** [45–70 ms] (incl. the 20 ms rotor spin-down) |
+| Correct rotor isolated | – | – | 72/72 in every scenario |
+| False alarms, 10 failure-free slaloms with wind + gust | – | – | 0/10 |
+| Time from failure to flip (baseline) | median 0.67 s | median 0.91 s | – |
+| Max deviation from the path after the failure, median / max | – | – | 1.49 m / 1.76 m |
+| Tracking RMS once recovered (failure + 3 s until landing), median / max | – | – | 7.3 cm / 12.2 cm (wind: 13.2 / 23.2 cm) |
+| Touchdown speed (survivors) | – | – | 0.40 m/s |
+
+![Top view and error over time for the GIF scenario](media/rotor_failure_example.png)
+
+**What the numbers say**
+- **Survival without obstacles is 72/72.** Every failure, at every point of the path and for every rotor, ends in a controlled landing. After recovery the path is tracked to 7 cm RMS while spinning (measured steady spin in hover: 9.5 rad/s with rotor 1 or 2 dead, 12.2 rad/s with rotor 3 or 4).
+- **In clutter, the first second decides.** Every pillar strike happened 0.75–0.96 s after the failure, during the spin-up transient. None happened while re-tracking the path. Whether a run survives depends almost entirely on *where* the rotor dies. All 36 failures at t ≥ 7.5 s survived, while every failure at t = 3.0 s and t = 6.0 s (the two tightest gaps) hit a pillar.
+- **The transient drift (~1.5 m) is physical, not a detection problem.** Before the spin builds up, the rotation that tips the dead rotor's side down can only be stopped by the dead rotor or by negative thrust on the opposite one. The X2 model carries 1 kg of its 1.325 kg in the four rotor bodies at the arm tips, so $J_z$ = 0.06 kg·m². The maximum yaw torque near hover is 0.26 N·m, which gives about 4 rad/s² of spin-up, so the airframe needs about a second before the gyroscopic coupling lets the controller hold the axis. Cutting the detection delay from 45 ms to 10 ms only reduced the hover drift from 1.40 to 1.22 m (rotor 1) and from 1.54 to 1.52 m (rotor 3).
+- **Clearance needed.** Pushing the pillars away from the path (seed 0, 24 runs each) raises survival as follows:
+
+   | rotor-tip clearance to the nearest pillar along the path | 0.67 m (default) | 0.92 m | 1.17 m | 1.42 m | 1.67 m |
+   |---|---|---|---|---|---|
+   | landed | 14/24 | 17/24 | 19/24 | 22/24 | 23/24 |
+
+### What failed and how I fixed it (rotor failure)
+All drift numbers are maximum horizontal deviations in hover tests (2–3 m altitude) with rotor 1 / rotor 3 failing, measured during development.
+1. **No yaw drag in the plant.** In my first spin-up test, a constant 0.15 N·m yaw torque accelerated the X2 at ~2 rad/s², and it was still accelerating at 16 rad/s after 7.5 s. MuJoCo's fluid drag is negligible for yaw, so relaxed hover had no equilibrium. *Fix:* explicit yaw damping (see the plant-change note above). This is a modelling assumption, not a controller trick.
+2. **A single LQR gain designed at full spin crashed every case** once the rate reference followed the measured spin (4/4 flips in hover tests). At zero spin the gyroscopic terms the gain relies on aren't there yet. *Fix:* gain scheduling on spin rate. This survived 4/4, but with **3.4 m / 3.1 m** of drift.
+3. **Clipping a negative command to 0 N adds thrust.** Right after the failure the LQR asks the opposite rotor for negative thrust. Clipping it to 0 raised the collective (both remaining neighbours were commanded to the 13 N limit), so the drone *climbed* 0.56 m and shot sideways at up to 4.7 m/s. *Fix:* project the thrusts onto the box with the collective held fixed. Drift fell from **3.35 / 3.05 m** to **2.45 / 2.64 m**.
+4. **Equilibrium choice and tilt limit.** Putting less thrust on the opposite rotor (ρ = 0.5 → 0.3) means faster spin and more yaw torque during spin-up: **1.89 / 2.13 m**. Raising the outer-loop tilt limit from 25° to 45° lets the position loop use the authority it gets back once spinning: **1.44 / 1.55 m**. In the clutter sweep, the 25° limit survives 10/24 instead of 14/24 (ablation below).
+5. **Wind offset after the switch.** With a 1.5 N crosswind, the recovered vehicle sat **32 cm** off the path (median RMS, seed 0). Its position integrator restarted from zero and winds up slowly. *Fix:* hand the nominal PID's integrator (which already holds the wind offset) to the relaxed-hover controller at the switch. That gave **13 cm**.
+6. **Ideas that did not help** (clutter sweep, seed 0, 24 runs each; see `ablation` in the JSON):
+
+   | variant | landed (of 24) | max deviation, median |
+   |---|---|---|
+   | default (tilt limit 45°) | 14 | 1.52 m |
+   | collective × cos(tilt error)^0.5 | 14 | 1.44 m |
+   | collective × cos(tilt error)^1 | 12 | 1.63 m |
+   | collective × cos(tilt error)^2 | 1 | 1.77 m |
+   | +30 % collective while spinning up | 14 | 1.46 m |
+   | +100 % collective while spinning up | 13 | 1.55 m |
+   | tilt limit 25° | 10 | 2.18 m |
+   | tilt limit 60° | 14 | 1.38 m |
+
+   Scaling the collective down while tilted trades sideways drift for altitude loss. In hover tests (with the earlier ρ = 0.5 trim), exponent 1 cut the rotor-1 drift from 2.45 to 1.57 m but lost 2.75 m of altitude, and in the clutter sweep it made survival worse. A collective boost for a faster spin-up did not reduce the drift either (1.46–1.55 m against 1.52 m).
+
+### Limitations (rotor failure)
+- Simulation only. The yaw damping value is assumed, not identified, and it sets the spin rate.
+- No sensor model for the controllers (true state). The detector has gyro noise only (no bias drift, no vibration). It saw 0 false alarms in 10 no-failure flights with wind and gusts, but that is a small sample.
+- In the closed loop the vehicle settles on a different member of the equilibrium family than the designed trim. Measured in hover: 9.5 / 12.2 rad/s spin and 9.0° / 14.8° body tilt, against the trim's 11.6 / 15.2 rad/s and 3.8° / 7.8° axis tilt. MuJoCo's fluid drag isn't in the design model, and there is no integral action on the reduced attitude. It still hovers within 5 cm.
+- No obstacle awareness: after the failure the vehicle simply tries to re-join the original path. A planner that knows the drift direction (toward the dead rotor's arm) could pick a safer re-entry. That is the obvious next step.
 
 ---
 
@@ -150,10 +241,12 @@ Each of these happened during development, and the numbers come from the runs wh
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e ".[media,dev]"
 
-pytest -q                                   # 17 tests, ~5-15 s
+pytest -q                                   # 27 tests, ~5-15 s
 python -m quadctl.experiments               # all experiments -> results/metrics.json + media/*.png (~10 min)
 python -m quadctl.experiments --only step figure8   # a subset
 python -m quadctl.render --controller MPC   # media/figure8.gif (PID / LQR also available)
+python -m quadctl.fault_experiments --gif   # rotor-failure sweeps -> results/fault_metrics.json, media/rotor_failure*.{gif,png} (~8 min)
+python -m quadctl.render --rotor-failure    # only re-render media/rotor_failure.gif
 ```
 
 Minimal use:
@@ -177,7 +270,8 @@ On headless Linux set `MUJOCO_GL=egl` (CI does this). The tests don't render.
 
 ```
 src/quadctl/
-  sim.py            MuJoCo wrapper: model build (MjSpec motor lag), params/allocation from XML, gusts, mass scaling
+  sim.py            MuJoCo wrapper: model build (MjSpec motor lag, optional yaw damping and pillars), params/allocation
+                    from XML, gusts, mass scaling, rotor failure injection, obstacle contact check
   linearize.py      mjd_transitionFD and hand-derived hover models, ZOH lift
   mixer.py          allocation inverse with saturation priority
   controllers/      pid.py, lqr.py, mpc.py
@@ -186,9 +280,11 @@ src/quadctl/
   trajectory.py     hover, step, smoothly ramped figure-8 (analytic vel/acc)
   metrics.py        rise/overshoot/settling, RMSE, recovery time
   experiments.py    every number in this README
-  render.py         offscreen GIF with trail, reference and gust arrow
+  render.py         offscreen GIFs: figure-8 with gust arrow; side-by-side rotor-failure comparison
+  fault.py          rotor-failure detector, relaxed-hover trim, spin-scheduled reduced-attitude LQR, FT wrapper
+  fault_experiments.py  pillar slalom, failure sweeps (clutter / wind / low altitude / clearance / ablation)
   assets/skydio_x2/ vendored from MuJoCo Menagerie (Apache-2.0, see its LICENSE)
-tests/              17 pytest tests (model, linearisation, controllers, estimator, metrics)
+tests/              27 pytest tests (model, linearisation, controllers, estimator, metrics, rotor failure)
 ```
 
 ## Honest limitations
@@ -199,7 +295,8 @@ tests/              17 pytest tests (model, linearisation, controllers, estimato
 
 ## Next steps
 - Nonlinear MPC (acados / CasADi), or iLQR linearised along the trajectory for aggressive flight.
-- Geometric SE(3) tracking controller (Lee et al.) as a fourth baseline. INDI for disturbance rejection.
+- Geometric SE(3) tracking controller (Lee et al.) as a fourth baseline. INDI for disturbance rejection, and incremental NDI (Sun et al.) as an alternative rotor-failure controller to compare with the LQR.
+- Rotor failure: drift-aware re-planning around obstacles after a failure, and identifying the yaw-damping coefficient from data instead of assuming it.
 - Fuse the mass estimate and the gust (external-force) estimate into the ESKF as extra states.
 - Rotor drag and ground effect in the plant. Sensor delays. Wind fields with Dryden turbulence.
 - Port the rate loop to C++ and run software-in-the-loop against PX4.
