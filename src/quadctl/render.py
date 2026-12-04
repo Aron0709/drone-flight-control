@@ -196,6 +196,76 @@ def render_rotor_failure(
     return out
 
 
+def render_replan_comparison(
+    out: Path = Path("media/rotor_failure_replan.gif"),
+    rotor: int = 1,
+    t_fail: float = 3.0,
+    fps: int = 10,
+    width: int = 460,
+    height: int = 340,
+) -> Path:
+    """Before vs after: round-1 fault-tolerant controller (re-joins the path, yaw 0) vs round 2 (failure-aware
+    heading + post-failure replanning to an emergency landing spot), same rotor failure in the pillar slalom."""
+    from PIL import Image
+
+    from quadctl.fault_experiments import (
+        WAYPOINTS,
+        Scenario,
+        SlalomThenLand,
+        fly,
+        make_controller,
+        make_sim,
+        scenario_clutter,
+        variant,
+    )
+
+    traj = SlalomThenLand(WAYPOINTS)
+    ref_pts = np.array([traj(t).pos for t in np.linspace(traj.t0, traj.t0 + traj.t_path, 200)])
+    specs = [
+        ("FT", "Before: relaxed hover, re-join path", Scenario(rotor=rotor, t_fail=t_fail, seed=0), (0.2, 0.8, 1.0)),
+        ("FT+R", "After: + heading + replan & land", variant(scenario_clutter, rotor, t_fail, 0), (1.0, 0.85, 0.2)),
+    ]
+    panels: list[list[Image.Image]] = []
+    for kind, title, sc, rgb in specs:
+        sim = make_sim()
+        m = sim.model
+        m.mat_texrepeat[m.material("groundplane").id] = [1.0, 1.0]
+        m.mat_reflectance[m.material("groundplane").id] = 0.0
+        m.vis.global_.offwidth = max(m.vis.global_.offwidth, width)
+        m.vis.global_.offheight = max(m.vis.global_.offheight, height)
+        m.vis.global_.fovy = 30.0
+        ctrl = make_controller(kind, sim, seed=0)
+        rec = _PanelRecorder(sim, kind, rotor, ref_pts, fps, width, height, ctrl, t_fail, title=title, trail_rgb=rgb)
+        res = fly(kind, sc, sim, on_frame=rec, ctrl=ctrl)
+        if res.outcome != "landed":
+            rec.info["status"] = "CRASHED: " + res.outcome.replace("_", " ")
+            sim.data.ctrl[:] = 0.0
+            for _ in range(int(2.0 / sim.dt)):
+                mujoco.mj_step(sim.model, sim.data)
+                rec(sim, sim.t)
+        else:
+            rec.info["status"] = f"LANDED in free space (touchdown {res.touchdown_speed or 0.0:.2f} m/s)"
+            for _ in range(int(1.0 / sim.dt)):
+                rec(sim, sim.t)
+        rec.renderer.close()
+        panels.append(rec.frames)
+    n = max(len(v) for v in panels)
+    combo = []
+    for i in range(n):
+        img = Image.new("RGB", (2 * width + 4, height), (15, 20, 30))
+        for j, fr in enumerate(panels):
+            img.paste(fr[min(i, len(fr) - 1)], (j * (width + 4), 0))
+        combo.append(img)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pal = combo[min(len(combo) - 1, int((t_fail + 3.0) * fps))].quantize(colors=96, method=Image.Quantize.MEDIANCUT)
+    q = [f.quantize(palette=pal, dither=Image.Dither.NONE) for f in combo]
+    durations = [int(1000 / fps)] * len(q)
+    durations[-1] = 2500
+    q[0].save(out, save_all=True, append_images=q[1:], duration=durations, loop=0, optimize=True)
+    combo[min(len(combo) - 1, int((t_fail + 2.0) * fps))].save(out.with_name(out.stem + "_frame.png"))
+    return out
+
+
 class _PanelRecorder:
     """``fly(on_frame=...)`` callback: keeps a trail and renders every ``1/fps`` seconds."""
 
@@ -210,8 +280,12 @@ class _PanelRecorder:
         height: int,
         ctrl: Controller,
         t_fail: float,
+        title: str | None = None,
+        trail_rgb: tuple[float, float, float] | None = None,
     ) -> None:
         self.ctrl = ctrl
+        self.trail_rgb = trail_rgb
+        self.plan_pts: Array | None = None
         self.t_fail = t_fail
         self.renderer = mujoco.Renderer(sim.model, height=height, width=width, max_geom=3000)
         self.cam = mujoco.MjvCamera()
@@ -224,6 +298,8 @@ class _PanelRecorder:
         self.ref_pts = ref_pts
         self.every = int(round(1.0 / (fps * sim.dt)))
         self.info = {"kind": kind}
+        if title is not None:
+            self.info["title"] = title
         self.frames: list[Image.Image] = []
         self.trail: list[Array] = []
         self.k = 0
@@ -234,16 +310,30 @@ class _PanelRecorder:
         t_det = getattr(self.ctrl, "t_detect", None)
         if t_det is not None and "det" not in self.info:
             rot = self.ctrl.detector.detected  # type: ignore[attr-defined]
-            self.info["det"] = f"detected +{1e3 * (t_det - self.t_fail):.0f} ms (rotor {rot + 1}) -> relaxed hover"
+            then = "replan + relaxed hover" if getattr(self.ctrl, "planner", None) is not None else "relaxed hover"
+            self.info["det"] = f"detected +{1e3 * (t_det - self.t_fail):.0f} ms (rotor {rot + 1}) -> {then}"
+        plan = getattr(self.ctrl, "plan", None)
+        if plan is not None and self.plan_pts is None:
+            ts = np.arange(plan.t0, plan.t_land + 1e-9, 0.05)
+            self.plan_pts = np.array([plan(float(x)).pos for x in ts], dtype=np.float64)
         if self.k % self.every == 0:
             self.renderer.update_scene(s.data, self.cam)
             sc = self.renderer.scene
             for a, b in zip(self.ref_pts[:-1:2], self.ref_pts[2::2]):
                 _add_line(sc, a, b, np.array([1.0, 1.0, 1.0, 0.5]), 0.01)
+            if self.plan_pts is not None:  # emergency plan (green) and the chosen landing spot
+                for a, b in zip(self.plan_pts[:-1], self.plan_pts[1:]):
+                    _add_line(sc, a, b, np.array([0.3, 1.0, 0.4, 0.9]), 0.014)
+                spot = self.plan_pts[-1].copy()
+                spot[2] = 0.02
+                _add_sphere(sc, spot, 0.12, np.array([0.3, 1.0, 0.4, 0.8]))
             n = len(self.trail)
             for i, (a, b) in enumerate(zip(self.trail[:-1], self.trail[1:])):
                 al = 0.3 + 0.7 * i / max(n - 1, 1)
-                col = [1.0, 0.55, 0.1, al] if self.info["kind"] == "PID" else [0.2, 0.8, 1.0, al]
+                if self.trail_rgb is not None:
+                    col = [*self.trail_rgb, al]
+                else:
+                    col = [1.0, 0.55, 0.1, al] if self.info["kind"] == "PID" else [0.2, 0.8, 1.0, al]
                 _add_line(sc, a, b, np.array(col), 0.018)
             if s.failed_rotors:
                 _add_sphere(sc, s.data.site_xpos[self.site], 0.09, np.array([1.0, 0.1, 0.1, 1.0]))
@@ -257,7 +347,9 @@ def _label(rgb: NDArray[np.uint8], info: dict[str, str], t: float, s: QuadSim) -
     img = Image.fromarray(rgb)
     d = ImageDraw.Draw(img)
     w = img.width
-    name = "Baseline: cascaded PID" if info["kind"] == "PID" else "Fault-tolerant: detector + relaxed hover"
+    name = info.get("title") or (
+        "Baseline: cascaded PID" if info["kind"] == "PID" else "Fault-tolerant: detector + relaxed hover"
+    )
     d.rectangle([0, 0, w, 36], fill=(15, 20, 30))
     d.text((8, 4), f"{name}   t={t:4.1f}s", fill=(240, 240, 240))
     line2 = ""
@@ -265,7 +357,7 @@ def _label(rgb: NDArray[np.uint8], info: dict[str, str], t: float, s: QuadSim) -
         line2 = f"ROTOR {min(s.failed_rotors) + 1} FAILED"
         if "det" in info:
             line2 += "   " + info["det"]
-        elif info["kind"] == "FT":
+        elif info["kind"] in ("FT", "FT+R"):
             line2 += "   detecting..."
     if "status" in info:
         line2 = info["status"]
@@ -279,7 +371,12 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("media/figure8.gif"))
     ap.add_argument("--duration", type=float, default=12.0)
     ap.add_argument("--rotor-failure", action="store_true", help="render media/rotor_failure.gif instead")
+    ap.add_argument("--replan", action="store_true", help="render media/rotor_failure_replan.gif (round 1 vs round 2)")
     args = ap.parse_args()
+    if args.replan:
+        p = render_replan_comparison()
+        print(f"wrote {p} ({p.stat().st_size / 1e6:.2f} MB)")
+        return
     if args.rotor_failure:
         p = render_rotor_failure()
         print(f"wrote {p} ({p.stat().st_size / 1e6:.2f} MB)")

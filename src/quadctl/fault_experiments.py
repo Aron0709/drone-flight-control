@@ -11,6 +11,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +20,9 @@ from scipy.interpolate import CubicSpline
 from quadctl.controllers.base import Controller
 from quadctl.controllers.lqr import LQRController
 from quadctl.controllers.pid import CascadedPID
+from quadctl.estimation import ESKF, SensorNoise
 from quadctl.fault import DEFAULT_YAW_DAMPING, DetectorConfig, FaultTolerantController, RelaxedHoverGains
+from quadctl.replan import EmergencyPlanner, PlannerConfig, ReplanningFTController
 from quadctl.rotations import Array
 from quadctl.sim import Gust, Pillar, QuadSim
 from quadctl.simulate import tilt_deg
@@ -65,6 +68,9 @@ class SlalomThenLand:
     t0: float = 1.0  # hover before departing
     hover_end: float = 1.5
     land_rate: float = 0.4  # [m/s]
+    # None: fly at yaw 0 (first round).  A number: point body x at (path heading + yaw_offset).  With +-90 deg the
+    # body y axis - the direction a rotor failure drifts the X2 - lies along the path instead of across it.
+    yaw_offset: float | None = None
 
     def __post_init__(self) -> None:
         seg = np.linalg.norm(np.diff(self.waypoints, axis=0), axis=1)
@@ -77,10 +83,18 @@ class SlalomThenLand:
     def duration(self) -> float:
         return self.t_land + self.waypoints[-1, 2] / self.land_rate + 2.0
 
+    def yaw(self, t: float) -> float:
+        if self.yaw_offset is None:
+            return 0.0
+        s = float(np.clip(t - self.t0, 0.05, self.t_path - 0.05))  # clamped spline: zero velocity at the very ends
+        v = np.asarray(self.spline(s, 1), dtype=np.float64)
+        return float(np.arctan2(v[1], v[0]) + self.yaw_offset)
+
     def __call__(self, t: float) -> Reference:
         z3 = np.zeros(3)
+        yaw = self.yaw(t)
         if t < self.t0:
-            return Reference(self.waypoints[0].copy(), z3, z3.copy())
+            return Reference(self.waypoints[0].copy(), z3, z3.copy(), yaw)
         s = min(t - self.t0, self.t_path)
         pos = np.asarray(self.spline(s), dtype=np.float64)
         if t - self.t0 >= self.t_path:
@@ -89,8 +103,10 @@ class SlalomThenLand:
                 pos = pos.copy()
                 pos[2] = pos[2] - self.land_rate * (t - self.t_land)
                 vel = np.array([0.0, 0.0, -self.land_rate])
-            return Reference(pos, vel, acc)
-        return Reference(pos, np.asarray(self.spline(s, 1), dtype=np.float64), np.asarray(self.spline(s, 2), dtype=np.float64))
+            return Reference(pos, vel, acc, yaw)
+        return Reference(
+            pos, np.asarray(self.spline(s, 1), dtype=np.float64), np.asarray(self.spline(s, 2), dtype=np.float64), yaw
+        )
 
 
 def make_sim(pillars: tuple[Pillar, ...] = PILLARS) -> QuadSim:
@@ -106,8 +122,15 @@ def pillar_clearance(pos: Array, pillars: tuple[Pillar, ...]) -> float:
 
 
 def make_controller(
-    kind: str, sim: QuadSim, seed: int = 0, gyro_std: float = 0.005, gains: RelaxedHoverGains | None = None
+    kind: str,
+    sim: QuadSim,
+    seed: int = 0,
+    gyro_std: float = 0.005,
+    gains: RelaxedHoverGains | None = None,
+    planner_cfg: PlannerConfig | None = None,
 ) -> Controller:
+    """``PID`` / ``LQR`` baselines, ``FT`` (first round: detector + relaxed hover, re-joins the path) or
+    ``FT+R`` (second round: the same plus post-failure replanning to an emergency landing spot)."""
     if kind == "PID":
         return CascadedPID(sim.nominal, sim.dt)
     if kind == "LQR":
@@ -116,6 +139,12 @@ def make_controller(
         cfg = DetectorConfig(gyro_std=gyro_std, seed=seed)
         return FaultTolerantController(
             CascadedPID(sim.nominal, sim.dt), sim.nominal, sim.dt, DEFAULT_YAW_DAMPING, cfg, gains=gains
+        )
+    if kind == "FT+R":
+        cfg = DetectorConfig(gyro_std=gyro_std, seed=seed)
+        planner = EmergencyPlanner(sim.pillars, DEFAULT_YAW_DAMPING, planner_cfg)
+        return ReplanningFTController(
+            CascadedPID(sim.nominal, sim.dt), sim.nominal, sim.dt, planner, DEFAULT_YAW_DAMPING, cfg, gains=gains
         )
     raise ValueError(kind)
 
@@ -129,6 +158,8 @@ class Scenario:
     gust: Gust | None = None
     traj: SlalomThenLand | None = None
     start_offset_std: float = 0.03  # random initial position offset [m] (seeded)
+    estimated: bool = False  # controllers and detector see ESKF-estimated state (noisy IMU + 50 Hz position fixes)
+    planner: PlannerConfig | None = None  # emergency-planner settings for "FT+R" (None = defaults)
 
 
 @dataclass
@@ -143,6 +174,11 @@ class FlightResult:
     max_dev_after_fail: float
     rms_dev_recovered: float | None
     max_alt_loss: float  # largest drop below the reference altitude before the landing phase [m]
+    rms_track_nominal: float = float("nan")  # tracking RMS before the failure (whole flight if none) [m]
+    rms_est_err: float = float("nan")  # RMS of |estimated - true position| over the flight [m] (0 with true state)
+    plan_ms: float | None = None  # wall-clock time of the emergency plan (replanning controller only)
+    plan_rollouts: int | None = None
+    predicted_clearance: float | None = None  # rotor-tip clearance the planner predicted for the chosen plan [m]
 
 
 def fly(
@@ -152,30 +188,43 @@ def fly(
     on_frame: Callable[[QuadSim, float], None] | None = None,
     gains: RelaxedHoverGains | None = None,
     ctrl: Controller | None = None,
+    planner_cfg: PlannerConfig | None = None,
 ) -> FlightResult:
     sim = sim or make_sim()
     traj = sc.traj or SlalomThenLand(WAYPOINTS)
     rng = np.random.default_rng(1000 + sc.seed)
     start = traj(0.0).pos + np.concatenate([rng.normal(0.0, sc.start_offset_std, 2), [0.0]])
-    sim.reset(start)
+    sim.reset(start, yaw=traj.yaw(0.0))
     sim.const_wind = np.zeros(3) if sc.wind is None else np.asarray(sc.wind, dtype=np.float64)
     sim.gusts = [] if sc.gust is None else [sc.gust]
-    ctrl = ctrl or make_controller(kind, sim, sc.seed, gains=gains)
+    # with the estimator the detector gets the ESKF's (noisy, bias-corrected) gyro and adds no noise of its own
+    ctrl = ctrl or make_controller(
+        kind, sim, sc.seed, gyro_std=0.0 if sc.estimated else 0.005, gains=gains, planner_cfg=planner_cfg or sc.planner
+    )
     ctrl.reset()
-    t_s, pos_s, ref_s, quat_s, cmd_s = [], [], [], [], []
+    est = ESKF(SensorNoise(), seed=2000 + sc.seed) if sc.estimated else None
+    if est is not None:
+        est.reset(sim.state())
+    t_s, pos_s, ref_s, quat_s, cmd_s, est_s = [], [], [], [], [], []
     outcome = "timeout"
     touchdown: float | None = None
-    n = int(round(traj.duration / sim.dt))
-    for _ in range(n):
+    t_end = traj.duration
+    while sim.t < t_end - 1e-9:
         t = sim.t
+        plan_land = getattr(ctrl, "t_land", None)
+        if plan_land is not None:  # an emergency plan may land later than the original path
+            t_end = max(traj.duration, plan_land + traj.waypoints[-1, 2] / traj.land_rate + 2.0)
         if sc.rotor is not None and t >= sc.t_fail and sc.rotor not in sim.failed_rotors:
             sim.fail_rotor(sc.rotor)
         st = sim.state()
+        meas = st if est is None else est.update(sim)
         ref = traj(t)
-        u = ctrl(t, st, ref, None)
+        u = ctrl(t, meas, ref, None)
+        used = getattr(ctrl, "ref_used", None) or ref  # the replanning controller may fly its own reference
         t_s.append(t)
         pos_s.append(st.pos)
-        ref_s.append(ref.pos)
+        est_s.append(meas.pos)
+        ref_s.append(used.pos)
         quat_s.append(st.quat)
         cmd_s.append(np.asarray(u, dtype=np.float64).copy())
         if on_frame is not None:
@@ -188,7 +237,8 @@ def fly(
             outcome = "crash_tilt"
             break
         if st.pos[2] < 0.12:
-            if t > traj.t_land:
+            t_land = getattr(ctrl, "t_land", None) or traj.t_land
+            if t > t_land:
                 outcome, touchdown = "landed", float(-st.vel[2])
             else:
                 outcome = "crash_ground"
@@ -199,20 +249,24 @@ def fly(
         "ref": np.asarray(ref_s, dtype=np.float64),
         "quat": np.asarray(quat_s, dtype=np.float64),
         "cmd": np.asarray(cmd_s, dtype=np.float64),
+        "est_pos": np.asarray(est_s, dtype=np.float64),
     }
     if outcome == "landed" and touchdown is not None and touchdown > 1.0:
         outcome = "hard_landing"
     dev = np.linalg.norm(log["pos"] - log["ref"], axis=1)
     tt = log["t"]
     after = tt >= (sc.t_fail if sc.rotor is not None else 0.0)
-    rec = (tt >= sc.t_fail + 3.0) & (tt < traj.t_land)
-    fly_phase = tt < traj.t_land
+    t_land_end = getattr(ctrl, "t_land", None) or traj.t_land
+    rec = (tt >= sc.t_fail + 3.0) & (tt < t_land_end)
+    fly_phase = tt < t_land_end
     clear = min(pillar_clearance(p, sim.pillars) for p in log["pos"]) if sim.pillars else float("inf")
     t_det: float | None = None
     det_rotor: int | None = None
     if isinstance(ctrl, FaultTolerantController):
         t_det = ctrl.t_detect
         det_rotor = ctrl.detector.detected
+    pinfo = ctrl.plan_info if isinstance(ctrl, ReplanningFTController) else None
+    nom = (tt >= traj.t0) & (tt < min(sc.t_fail if sc.rotor is not None else np.inf, traj.t_land))
     return FlightResult(
         log=log,
         outcome=outcome,
@@ -224,6 +278,11 @@ def fly(
         max_dev_after_fail=float(dev[after].max()) if after.any() else float("nan"),
         rms_dev_recovered=float(np.sqrt(np.mean(dev[rec] ** 2))) if rec.sum() > 10 and outcome == "landed" else None,
         max_alt_loss=float(np.max(log["ref"][fly_phase, 2] - log["pos"][fly_phase, 2])) if fly_phase.any() else float("nan"),
+        rms_track_nominal=float(np.sqrt(np.mean(dev[nom] ** 2))) if nom.any() else float("nan"),
+        rms_est_err=float(np.sqrt(np.mean(np.sum((log["est_pos"] - log["pos"]) ** 2, axis=1)))),
+        plan_ms=None if pinfo is None else pinfo.wall_ms,
+        plan_rollouts=None if pinfo is None else pinfo.rollouts,
+        predicted_clearance=None if pinfo is None else pinfo.predicted_clearance,
     )
 
 
@@ -249,6 +308,29 @@ def summarize(results: list[tuple[dict[str, object], FlightResult]]) -> dict[str
     no_fail = [r for k, r in results if k.get("rotor") is None]
     if no_fail:
         out["false_alarms"] = sum(r.t_detect is not None for r in no_fail)
+    trk = [r.rms_track_nominal for _, r in results if np.isfinite(r.rms_track_nominal)]
+    if trk:
+        out["rms_tracking_before_failure_m"] = {"median": _r(float(np.median(trk))), "max": _r(float(np.max(trk)))}
+    est = [r.rms_est_err for _, r in results if r.rms_est_err > 0]
+    if est:
+        out["rms_position_estimate_error_m"] = {"median": _r(float(np.median(est))), "max": _r(float(np.max(est)))}
+    plans = [r for _, r in results if r.plan_ms is not None]
+    if plans:
+        out["plan_wall_ms"] = {
+            "median": _r(float(np.median([r.plan_ms for r in plans])), 0),
+            "max": _r(float(np.max([r.plan_ms for r in plans])), 0),
+        }
+        out["plan_rollouts_median"] = _r(float(np.median([r.plan_rollouts or 0 for r in plans])), 1)
+        errs = [
+            abs(r.predicted_clearance - r.min_clearance)
+            for r in plans
+            if r.predicted_clearance is not None and np.isfinite(r.predicted_clearance) and np.isfinite(r.min_clearance)
+        ]
+        if errs:
+            out["predicted_vs_actual_clearance_abs_err_m"] = {
+                "median": _r(float(np.median(errs))),
+                "max": _r(float(np.max(errs))),
+            }
     if delays:
         out["detection_delay_ms"] = {
             "median": _r(1e3 * float(np.median(delays)), 1),
@@ -273,6 +355,22 @@ def summarize(results: list[tuple[dict[str, object], FlightResult]]) -> dict[str
     return out
 
 
+_SIMS: dict[tuple[Pillar, ...], QuadSim] = {}
+
+
+def _run_task(
+    task: tuple[str, Callable[[int, float, int], Scenario], int, float, int, tuple[Pillar, ...], RelaxedHoverGains | None],
+) -> tuple[dict[str, object], FlightResult]:
+    kind, make_scenario, rotor, tf, seed, pillars, gains = task
+    sim = _SIMS.get(pillars)
+    if sim is None:
+        sim = _SIMS[pillars] = make_sim(pillars)
+    sc = make_scenario(rotor, tf, seed)
+    r = fly(kind, sc, sim, gains=gains)
+    r.log = {}  # keep worker -> parent traffic small; sweeps only need the scalars
+    return {"rotor": sc.rotor, "t_fail": tf, "seed": seed}, r
+
+
 def sweep(
     kinds: tuple[str, ...],
     rotors: tuple[int, ...],
@@ -282,32 +380,41 @@ def sweep(
     pillars: tuple[Pillar, ...] = PILLARS,
     verbose: bool = True,
     gains: RelaxedHoverGains | None = None,
+    jobs: int = 1,
 ) -> tuple[dict[str, object], dict[str, list[dict[str, object]]]]:
-    sim = make_sim(pillars)
+    """Run every (kind, rotor, t_fail, seed) combination; ``jobs`` > 1 spreads the runs over worker processes
+    (``make_scenario`` must then be picklable: a module-level function or a ``functools.partial`` of one)."""
     summary: dict[str, object] = {}
     rows: dict[str, list[dict[str, object]]] = {}
     for kind in kinds:
-        res: list[tuple[dict[str, object], FlightResult]] = []
+        tasks = [(kind, make_scenario, rotor, tf, seed, pillars, gains) for rotor in rotors for tf in t_fails for seed in seeds]
+        if jobs > 1:
+            import multiprocessing as mp
+
+            with mp.get_context("spawn").Pool(jobs) as pool:
+                res = pool.map(_run_task, tasks, chunksize=1)
+        else:
+            res = [_run_task(t) for t in tasks]
         rows[kind] = []
-        for rotor in rotors:
-            for tf in t_fails:
-                for seed in seeds:
-                    sc = make_scenario(rotor, tf, seed)
-                    r = fly(kind, sc, sim, gains=gains)
-                    key: dict[str, object] = {"rotor": sc.rotor, "t_fail": tf, "seed": seed}
-                    res.append((key, r))
-                    rows[kind].append(
-                        {
-                            **key,
-                            "outcome": r.outcome,
-                            "t_end": _r(r.t_end, 2),
-                            "detect_delay_ms": None if r.t_detect is None else _r(1e3 * (r.t_detect - tf), 1),
-                            "detected_rotor": r.detected_rotor,
-                            "max_dev_m": _r(r.max_dev_after_fail),
-                            "min_clearance_m": _r(r.min_clearance),
-                            "touchdown_mps": _r(r.touchdown_speed),
-                        }
-                    )
+        for key, r in res:
+            tf = float(key["t_fail"])  # type: ignore[arg-type]
+            rows[kind].append(
+                {
+                    **key,
+                    "outcome": r.outcome,
+                    "t_end": _r(r.t_end, 2),
+                    "detect_delay_ms": None if r.t_detect is None else _r(1e3 * (r.t_detect - tf), 1),
+                    "detected_rotor": r.detected_rotor,
+                    "max_dev_m": _r(r.max_dev_after_fail),
+                    "min_clearance_m": _r(r.min_clearance),
+                    "touchdown_mps": _r(r.touchdown_speed),
+                    **(
+                        {}
+                        if r.plan_ms is None
+                        else {"plan_ms": _r(r.plan_ms, 0), "predicted_clearance_m": _r(r.predicted_clearance)}
+                    ),
+                }
+            )
         summary[kind] = summarize(res)
         if verbose:
             print(kind, json.dumps(summary[kind]), flush=True)
@@ -333,6 +440,34 @@ def scenario_low(rotor: int, t_fail: float, seed: int) -> Scenario:
     wp = WAYPOINTS.copy()
     wp[:, 2] = 0.6
     return Scenario(rotor=rotor, t_fail=t_fail, seed=seed, traj=SlalomThenLand(wp))
+
+
+FAILURE_AWARE_YAW = float(np.pi / 2)  # round 2: body y (the X2's post-failure drift axis) along the path
+
+
+# a ~10x cheaper planner (fewer candidates, one agility profile, shorter and sparser rollouts) to show the trade-off
+FAST_PLANNER = PlannerConfig(radii=(0.0, 1.0, 2.0, 3.0), n_dirs=8, horizon=1.2, rollout_every=4, profiles=((2.0, 1.0, 0.6),))
+
+
+def variant(
+    base: Callable[[int, float, int], Scenario],
+    rotor: int,
+    t_fail: float,
+    seed: int,
+    yaw_offset: float | None = FAILURE_AWARE_YAW,
+    estimated: bool = False,
+    no_failure: bool = False,
+    planner: PlannerConfig | None = None,
+) -> Scenario:
+    """Round-2 version of a scenario: failure-aware heading and/or ESKF state (use with ``functools.partial``)."""
+    sc = base(rotor, t_fail, seed)
+    wp = sc.traj.waypoints if sc.traj is not None else WAYPOINTS
+    sc.traj = SlalomThenLand(wp, yaw_offset=yaw_offset)
+    sc.estimated = estimated
+    sc.planner = planner
+    if no_failure:
+        sc.rotor = None
+    return sc
 
 
 def pillars_pushed(extra: float, pillars: tuple[Pillar, ...] = PILLARS) -> tuple[Pillar, ...]:
@@ -398,8 +533,15 @@ def plot_examples(out: Path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="small sweep for a smoke test")
-    ap.add_argument("--gif", action="store_true")
-    ap.add_argument("--only", nargs="*", default=["clutter", "hover", "wind", "low", "nominal", "clearance", "ablation"])
+    ap.add_argument("--gif", action="store_true", help="also render media/rotor_failure.gif and media/rotor_failure_replan.gif")
+    ap.add_argument(
+        "--only",
+        nargs="*",
+        default=["r2_clutter", "r2_eskf", "r2_open", "r2_wind", "r2_low", "r2_false_alarms"],
+        help="round-1 sections: clutter hover wind low nominal clearance ablation; "
+        "round-2 sections: r2_clutter r2_eskf r2_fast r2_open r2_wind r2_low r2_false_alarms",
+    )
+    ap.add_argument("--jobs", type=int, default=3, help="worker processes for the round-2 sweeps")
     args = ap.parse_args()
     out = Path("results")
     out.mkdir(exist_ok=True)
@@ -474,6 +616,74 @@ def main() -> None:
             "runs": rows,
             "setup": "no rotor failure, wind + gust; any detection is a false alarm",
         }
+    r2 = report.setdefault("round2", {})
+    assert isinstance(r2, dict)
+    r2["setup"] = (
+        "Round 2. Same 72-run protocol (4 rotors x 6 failure times x 3 seeds) and success criterion as round 1. "
+        "'heading' = failure-aware yaw (body y along the path); 'FT+R' = fault-tolerant controller + post-failure "
+        "replanning to an emergency landing spot; 'eskf' = controllers and detector run on ESKF-estimated state "
+        "(noisy, biased gyro + noisy accelerometer at 200 Hz, 3 cm position fixes + heading at 50 Hz)."
+    )
+
+    def r2_sweep(
+        name: str,
+        kind: str,
+        base: Callable[[int, float, int], Scenario],
+        pillars: tuple[Pillar, ...] = PILLARS,
+        seeds_: tuple[int, ...] = seeds,
+        rotors_: tuple[int, ...] = rotors,
+        t_fails_: tuple[float, ...] = t_fails,
+        yaw_offset: float | None = FAILURE_AWARE_YAW,
+        estimated: bool = False,
+        no_failure: bool = False,
+        planner: PlannerConfig | None = None,
+    ) -> None:
+        mk = partial(variant, base, yaw_offset=yaw_offset, estimated=estimated, no_failure=no_failure, planner=planner)
+        s_, rows_ = sweep((kind,), rotors_, t_fails_, seeds_, mk, pillars=pillars, verbose=False, jobs=args.jobs)
+        r2[name] = {
+            "summary": s_[kind],
+            "runs": rows_[kind],
+            "variant": {
+                "controller": kind,
+                "pillars": bool(pillars),
+                "failure_aware_heading": yaw_offset is not None,
+                "estimated_state": estimated,
+                "scenario": base.__name__,
+                "planner": "default" if planner is None else repr(planner),
+            },
+        }
+        print(name, json.dumps(s_[kind]), f"({time.time() - t0:.0f} s)", flush=True)
+        path.write_text(json.dumps(report, indent=1))
+
+    if "r2_clutter" in args.only:
+        r2_sweep("clutter_FT_heading", "FT", scenario_clutter)
+        r2_sweep("clutter_FT+R_yaw0", "FT+R", scenario_clutter, yaw_offset=None)
+        r2_sweep("clutter_FT+R", "FT+R", scenario_clutter)
+    if "r2_eskf" in args.only:
+        r2_sweep("clutter_FT_yaw0_eskf", "FT", scenario_clutter, yaw_offset=None, estimated=True)
+        r2_sweep("clutter_FT+R_eskf", "FT+R", scenario_clutter, estimated=True)
+    if "r2_fast" in args.only:
+        r2_sweep("clutter_FT+R_fastplanner", "FT+R", scenario_clutter, planner=FAST_PLANNER)
+    if "r2_open" in args.only:
+        r2_sweep("open_space_FT+R", "FT+R", scenario_clutter, pillars=())
+    if "r2_wind" in args.only:
+        r2_sweep("wind_FT+R", "FT+R", scenario_wind)
+        r2_sweep("wind_FT+R_eskf", "FT+R", scenario_wind, estimated=True)
+    if "r2_low" in args.only:
+        r2_sweep("low_FT+R", "FT+R", scenario_low)
+        r2_sweep("low_FT+R_eskf", "FT+R", scenario_low, estimated=True)
+    if "r2_false_alarms" in args.only:
+        for est_ in (False, True):
+            r2_sweep(
+                f"no_failure_wind_FT+R{'_eskf' if est_ else ''}",
+                "FT+R",
+                scenario_wind,
+                seeds_=tuple(range(10)),
+                rotors_=(0,),
+                t_fails_=(5.0,),
+                estimated=est_,
+                no_failure=True,
+            )
     report["config"] = {
         "yaw_damping": DEFAULT_YAW_DAMPING,
         "gyro_noise_std_detector": 0.005,
@@ -481,13 +691,14 @@ def main() -> None:
         "motor_tau_s": 0.02,
     }
     path.write_text(json.dumps(report, indent=1))
-    plot_examples(Path("media/rotor_failure_example.png"))
+    if any(k in args.only for k in ("clutter", "hover", "wind", "low")):
+        plot_examples(Path("media/rotor_failure_example.png"))
     print(f"done in {time.time() - t0:.0f} s -> {path}")
     if args.gif:
-        from quadctl.render import render_rotor_failure
+        from quadctl.render import render_replan_comparison, render_rotor_failure
 
-        p = render_rotor_failure()
-        print(f"wrote {p}")
+        for p in (render_rotor_failure(), render_replan_comparison()):
+            print(f"wrote {p}")
 
 
 if __name__ == "__main__":

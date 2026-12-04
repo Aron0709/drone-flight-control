@@ -1,6 +1,6 @@
 # quadctl: quadcopter flight control in MuJoCo (PID vs LQR vs MPC)
 
-**A Skydio X2 quadrotor in MuJoCo, flown by three controllers I wrote from scratch: cascaded PID, LQR with integral action, and a linear MPC with preview and rotor-limit constraints. Each one is fed by an error-state EKF and tested against gusts, payload changes and mass errors. When a rotor dies mid-flight, a gyro-residual detector and a "relaxed hover" controller keep the drone flying on three rotors ([jump to the rotor-failure section](#edge-case-a-rotor-dies-mid-flight)).**
+**A Skydio X2 quadrotor in MuJoCo, flown by three controllers I wrote from scratch: cascaded PID, LQR with integral action, and a linear MPC with preview and rotor-limit constraints. Each one is fed by an error-state EKF and tested against gusts, payload changes and mass errors. When a rotor dies mid-flight, a gyro-residual detector and a "relaxed hover" controller keep the drone flying on three rotors ([jump to the rotor-failure section](#edge-case-a-rotor-dies-mid-flight)). In round 2, a failure-aware heading and a rollout-based emergency planner raise survival in a pillar slalom from 42/72 to 70/72, and to 68/72 with every controller running on ESKF-estimated state ([round 2](#round-2-replan-around-the-pillars-fly-a-failure-aware-heading-and-run-on-estimated-state)).**
 
 ![MPC flying a figure-8 with a 6 N side gust (red arrow)](media/figure8.gif)
 
@@ -130,9 +130,88 @@ All drift numbers are maximum horizontal deviations in hover tests (2–3 m alti
 
 ### Limitations (rotor failure)
 - Simulation only. The yaw damping value is assumed, not identified, and it sets the spin rate.
-- No sensor model for the controllers (true state). The detector has gyro noise only (no bias drift, no vibration). It saw 0 false alarms in 10 no-failure flights with wind and gusts, but that is a small sample.
+- No sensor model for the controllers (true state). The detector has gyro noise only (no bias drift, no vibration). It saw 0 false alarms in 10 no-failure flights with wind and gusts, but that is a small sample. *(Addressed in round 2: everything also runs on the ESKF.)*
 - In the closed loop the vehicle settles on a different member of the equilibrium family than the designed trim. Measured in hover: 9.5 / 12.2 rad/s spin and 9.0° / 14.8° body tilt, against the trim's 11.6 / 15.2 rad/s and 3.8° / 7.8° axis tilt. MuJoCo's fluid drag isn't in the design model, and there is no integral action on the reduced attitude. It still hovers within 5 cm.
-- No obstacle awareness: after the failure the vehicle simply tries to re-join the original path. A planner that knows the drift direction (toward the dead rotor's arm) could pick a safer re-entry. That is the obvious next step.
+- No obstacle awareness: after the failure the vehicle simply tries to re-join the original path. A planner that knows the drift direction (toward the dead rotor's arm) could pick a safer re-entry. That is the obvious next step. *(Addressed in round 2, below.)*
+
+---
+
+## Round 2: replan around the pillars, fly a failure-aware heading, and run on estimated state
+
+![Rotor 2 fails at t = 3 s just before the tightest gate. Left: the round-1 fault-tolerant controller tries to re-join the path and hits a pillar. Right: the round-2 controller flies a failure-aware heading, replans to an emergency landing spot in free space, and lands](media/rotor_failure_replan.gif)
+
+*Same slalom, same failure: rotor 2 stops at t = 3.0 s (red dot), just before the gate at x = −1.5 m. **Left (before, round 1):** relaxed hover that tries to re-join the original path. It spins up, drifts sideways into the gate and hits a pillar 0.86 s after the failure. **Right (after, round 2):** the vehicle has been flying with its body y axis along the path. The detector isolates the rotor after 50 ms, and the planner picks an emergency landing spot behind the vehicle in free space and a reduced-agility path to it (green line and dot). The twin rollout predicted 0.67 m of rotor-tip clearance and the flight got 0.68 m. It touches down at 0.40 m/s.*
+
+Round 1 left two gaps. In clutter only 42/72 runs survived, and the controllers were fed the true state. Round 2 fixes both. Everything below uses the same 72-run protocol (4 rotors × 6 failure times × 3 seeds), the same success criterion and the same plant. All numbers are in [`results/fault_metrics.json`](results/fault_metrics.json) under `round2`. The round-1 numbers in the same file (`clutter`, `clutter_wind`, `clutter_low`, …) are kept unchanged for comparison.
+
+### Results
+
+| Pillar slalom (72 runs each) | state fed to controllers | landed | pillar hits |
+|---|---|---|---|
+| *Round 1:* relaxed hover, re-join the path, yaw 0 | true | *42/72 (58 %)* | *30* |
+| + failure-aware heading only | true | 63/72 (88 %) | 9 |
+| + post-failure replanning only (yaw 0) | true | 61/72 (85 %) | 11 |
+| **+ heading + replanning (round 2, "FT+R")** | true | **70/72 (97 %)** | 2 |
+| *Round 1* controller on the ESKF | **ESKF** | 39/72 (54 %) | 33 |
+| **Round 2 (FT+R) on the ESKF** | **ESKF** | **68/72 (94 %)** | 4 |
+| Round 2 with a ~5× cheaper planner ⁶ | true | 70/72 (97 %) | 0 (2 flips) |
+
+| Other scenarios (72 runs each) | round 1 (true state) | round 2, true state | round 2, ESKF |
+|---|---|---|---|
+| Same path, no pillars | 72/72 | 72/72 | – |
+| Slalom + 1.5 N wind + 4 N gust 0.5 s after the failure | 39/72 (33 pillar hits) | **68/72** (2 pillar hits, 2 flips) | 65/72 (3 pillar hits, 4 flips) |
+| Slalom at 0.6 m altitude | 42/72 (0 ground strikes) | **70/72** (2 pillar hits, 0 ground strikes) | 67/72 (5 pillar hits, 0 ground strikes) |
+| False alarms, 10 failure-free slaloms with wind + gust | 0/10 | 0/10 | 0/10 |
+
+| Round 2 (FT+R), clutter | true state | ESKF |
+|---|---|---|
+| Detection delay, median [min–max] | 50 ms [45–70] | 55 ms [50–75] |
+| Correct rotor isolated | 72/72 | 72/72 |
+| Tracking RMS before the failure, median / max | 1.3 / 2.0 cm | 3.4 / 5.0 cm |
+| Position-estimate error (RMS over the flight), median / max | – | 1.5 / 2.0 cm |
+| Tracking RMS once recovered (failure + 3 s until landing), median / max | 7.4 / 14.3 cm | 10.3 / 22.9 cm |
+| Smallest rotor-tip clearance of any survivor | 7.3 cm | −4.1 cm ⁴ |
+| Touchdown speed, median | 0.40 m/s | 0.40 m/s |
+| Planner: rollouts per plan, median | 43.5 | 43.5 |
+| Planner: \|predicted − flown\| clearance ⁵, median / max | 2.0 / 24.8 cm | 3.2 / 47.8 cm |
+| Planner: Python wall-clock time per plan, median / max ³ | 6.8 / 15.3 s | 6.6 / 18.1 s |
+
+³ Simulated time is paused while the planner runs. The plan is modelled as arriving 100 ms after detection, and the vehicle brakes in the meantime. The wall-clock time was measured with 3 sweep workers on a laptop shared with other jobs (load average 20–27), so it says more about pure-Python rollouts than about the method. It is still far from real time, see the limitations.
+⁴ A survivor can score below 0 by the cylinder-vs-tip-circle metric without touching anything in MuJoCo (the metric treats the rotor disk as a full circle at every yaw angle).
+⁵ "Predicted" is the chosen plan's rollout score: the minimum rotor-tip clearance over the 1.6 s rollout, or the tilt-risk term when that is smaller. "Flown" is the minimum clearance over the whole flight.
+⁶ `FAST_PLANNER`: 4 rings × 8 directions, one agility profile, 1.2 s rollouts checked every 4th step. Median 5 rollouts and 1.4 s per plan (max 2.9 s), against 43.5 rollouts and 6.8 s. It survives just as often, but with less margin: median flown clearance 0.43 m against 0.55 m, and 12 runs under 0.15 m against 6. Its two losses are the same rotor-3 / 4.5 s cases, this time as flips.
+
+**What the numbers say**
+- **Most of the gain comes from where the drift goes, not how big it is.** The spin-up drift is still about 1.4 m (median max deviation 1.38 m, against 1.49 m in round 1). The round-2 vehicle simply arranges for the drift to go somewhere free. The first-round failures at t = 3.0 s and 6.0 s (0/24 survived) are now 24/24.
+- **Heading and replanning fix different failures**, so they add up. The heading alone leaves 9 strikes (rotor 4 at 3.0 s, rotor 2 at 7.5 s, …) and replanning alone leaves 11. Together only 2 are left, both rotor 3 at 4.5 s (seeds 1 and 2). In those two the planner *knew* it had no safe option: its best candidate predicted −0.22 m of clearance.
+- **Estimation costs 2 runs.** Both ESKF-only losses (rotor 2 at 7.5 s, seeds 1 and 2) were plans predicted safe at +0.35 m that then hit. The twin starts from the *estimated* state, and a few centimetres of position/velocity error right before a ~1.4 m drift were enough to turn a predicted pass into a strike. Nominal tracking goes from 1.3 to 3.4 cm RMS, which matches the round-1 figure-8 result: with 3 cm position fixes, estimation is the bottleneck.
+- **Wind and the low pass.** Round 2 lifts the wind + gust stretch from 39/72 to 68/72 and the 0.6 m pass from 42/72 to 70/72, still with no ground strikes. Wind adds a failure mode round 1 never showed: 2 flips (4 on the ESKF). The twin plans without wind, so its prediction error grows from a 2 cm median in calm air to 9 cm in wind (11 cm on the ESKF). A 4 N gust arriving 0.5 s into the spin-up can push the airframe past 80°.
+- **Open space stays at 72/72.** With nothing to prune against, the planner runs ~240 rollouts per plan there (26 s median wall time), because only the tilt term separates the candidates.
+- **Detection on the estimated gyro works.** It sees the noisy, biased gyro after the ESKF's bias correction. The delay grows by 5 ms, and isolation is still 72/72.
+
+### How round 2 works ([`replan.py`](src/quadctl/replan.py), [`fault_experiments.py`](src/quadctl/fault_experiments.py))
+1. **Failure-aware heading (nominal flight, cheap).** An open-space hover test showed that the X2's spin-up drift is almost entirely along **body ±y**: about 1.3 m sideways and at most 0.7 m along x, toward the side of the dead rotor. That is the direction of the arms' longer lever (0.18 m in y against 0.14 m in x). In round 1 the vehicle flew at yaw 0, so body y pointed *across* the path, straight at the gate pillars. Round 2 points body x at the path heading + 90° (`SlalomThenLand(yaw_offset=π/2)`), so a failure drifts the vehicle *along* the corridor, forward through the gate or back the way it came. This costs nothing in nominal flight, since tracking RMS stays at 1.3 cm.
+2. **Post-failure replanning to an emergency landing spot.** When the detector fires:
+   - *Candidates:* landing spots on 6 rings (0–3 m) × 16 directions around the braking point, at cruise altitude. A spot needs ≥ 0.6 m of rotor-tip clearance.
+   - *Reduced-agility reference* for each spot: keep braking (2 m/s²) for the 100 ms planning latency, then a quintic to the spot with one of three agility profiles (brake 2 m/s², 1 m/s², 0.6 m/s / brake 2 m/s², 2 m/s², 1 m/s / brake 3 m/s², 1 m/s², 0.6 m/s), hover 1.5 s, then descend at 0.4 m/s. A reference that passes closer than 0.3 m to a pillar is dropped.
+   - *Rollout on a twin:* each surviving reference is flown for 1.6 s, which covers the window where every round-1 strike happened, by a deep copy of the relaxed-hover controller on a **pillar-free copy of the MuJoCo model, without wind**. The rollout starts from the state at detection. This is what predicts the spin-up drift for each specific command, which no geometric planner can do.
+   - *Score* = min(predicted rotor-tip clearance during the rollout, geometric clearance of the rest of the reference − 0.15 m tracking allowance, 0.03 m/° × (75° − peak tilt)). The highest score wins. Rollouts are pruned as soon as they fall below the best score so far, and candidates are tried in order of geometric clearance.
+   - After the plan, the relaxed-hover controller tracks the plan instead of the original path, and the landing is judged against the plan's own descent time.
+3. **Nominal path inflation, considered and dropped.** The two binding gates (x = ±1.5 m) are 2.4 m wide. Through their centres the best possible rotor-tip clearance is 0.69 m, and the path already has 0.67 m. Inflation is cheap only where it doesn't matter.
+4. **Estimated state.** `Scenario(estimated=True)` runs the existing ESKF (noisy, biased gyro and noisy accelerometer at 200 Hz, 3 cm position fixes and 0.02 rad heading at 50 Hz). The nominal PID, the detector, the relaxed-hover controller and the planner's initial state all use the estimate. Success, contacts and clearances are judged on the true state.
+
+### What failed and how I fixed it (round 2)
+1. **Replanning alone barely helped where it mattered.** With yaw 0, seed 0 went from 14/24 to 18/24, but for the t = 3.0 s failures *every* one of ~24 candidate plans was predicted to strike (best predicted clearance −0.21 to −0.38 m). During the first ~0.8 s the drift is set by physics, not by the reference. *Fix:* I measured where the drift goes (body ±y, see above) and flew a heading that sends it along the corridor. Heading alone gave 22/24 on seed 0 and heading + replanning 24/24.
+2. **The planner picked a near-flip.** With a clearance-only score it chose a 2 m retreat, rotor 3 at 4.5 s. The real flight went through a **77° tilt** (3° from the crash limit) and a 5.5 m excursion before it landed. The twin had predicted that excursion, but the score only looked at clearance. *Fix:* peak rollout tilt enters the score (0.03 m per degree below 75°, and > 80° counts as a crash).
+3. **Removing the planning latency made results *worse*** (10/12 instead of 12/12 on the 12 hardest seed-0 runs). With latency 0 the candidate references start from a different state and happened to contain no good option. So the outcome hinged on **how diverse the candidate set was**. A harder brake alone (4 m/s²) landed only 6/12. *Fix:* try every spot with three agility profiles. Mean flown clearance on those 12 runs went 0.347 → 0.379 m (two profiles) → 0.414 m (three).
+4. **No reference can beat the drift in hover.** As a unit-test idea I put a single pillar 1.5–2.1 m beside a *hovering* vehicle. The round-1 controller and the replanner got the same clearance (within 4 cm) at every distance. Without forward speed there is nothing to redirect in the first second. The replanner pays off in the slalom because it decides what happens to the 1 m/s of momentum.
+
+### Limitations (round 2)
+- **The planner is not real-time.** The default takes ~7 s of Python per plan (~45 rollouts × 320 steps), and the cheap configuration 1.4 s, against the 100 ms latency budget the simulation assumes. That is 14–70× too slow. Options: a C++ rollout (MuJoCo itself is ~8 µs per step here; the Python controller is ~115 µs), or a library of drift primitives per rotor and entry velocity precomputed offline (the drift is translation- and yaw-invariant), so that online planning becomes a collision check.
+- **The twin is the plant.** The rollouts use the same MuJoCo model as the simulator, minus pillars and wind. Real model error (yaw damping, rotor aerodynamics) would widen the 2–3 cm prediction error. The two ESKF losses show how little state error it takes.
+- **The heading trick is specific to this airframe and corridor.** It relies on the X2's drift being mostly along body y, and on the free direction being along the path. In an open field with obstacles on all sides it buys nothing, and replanning has to carry the load.
+- **Known obstacle map.** The pillars are assumed known exactly (no perception), and the planner only considers landing spots within 3 m at cruise altitude.
+- Everything else from round 1 still applies: assumed yaw damping, simulation only, and a sensor model without delays or vibration.
 
 ---
 
@@ -241,12 +320,15 @@ Each of these happened during development, and the numbers come from the runs wh
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e ".[media,dev]"
 
-pytest -q                                   # 27 tests, ~5-15 s
+pytest -q                                   # 33 tests, ~15-25 s
 python -m quadctl.experiments               # all experiments -> results/metrics.json + media/*.png (~10 min)
 python -m quadctl.experiments --only step figure8   # a subset
 python -m quadctl.render --controller MPC   # media/figure8.gif (PID / LQR also available)
-python -m quadctl.fault_experiments --gif   # rotor-failure sweeps -> results/fault_metrics.json, media/rotor_failure*.{gif,png} (~8 min)
-python -m quadctl.render --rotor-failure    # only re-render media/rotor_failure.gif
+python -m quadctl.fault_experiments         # round-2 sweeps (heading, replanning, ESKF, wind, low) -> results/fault_metrics.json["round2"]
+                                            #   (~50 min with --jobs 3 on a loaded laptop; the planner is pure-Python rollouts)
+python -m quadctl.fault_experiments --only clutter hover wind low nominal clearance ablation   # round-1 sweeps (~8 min)
+python -m quadctl.render --rotor-failure    # media/rotor_failure.gif (round 1: PID vs fault-tolerant)
+python -m quadctl.render --replan           # media/rotor_failure_replan.gif (round 1 vs round 2)
 ```
 
 Minimal use:
@@ -280,11 +362,14 @@ src/quadctl/
   trajectory.py     hover, step, smoothly ramped figure-8 (analytic vel/acc)
   metrics.py        rise/overshoot/settling, RMSE, recovery time
   experiments.py    every number in this README
-  render.py         offscreen GIFs: figure-8 with gust arrow; side-by-side rotor-failure comparison
+  render.py         offscreen GIFs: figure-8 with gust arrow; side-by-side rotor-failure comparisons (round 1, round 1 vs 2)
   fault.py          rotor-failure detector, relaxed-hover trim, spin-scheduled reduced-attitude LQR, FT wrapper
-  fault_experiments.py  pillar slalom, failure sweeps (clutter / wind / low altitude / clearance / ablation)
+  fault_experiments.py  pillar slalom (optional failure-aware heading), failure sweeps (clutter / wind / low altitude /
+                    clearance / ablation; round 2: heading, replanning, ESKF), parallel sweep runner
+  replan.py         post-failure emergency planner: landing-spot candidates, quintic reduced-agility references,
+                    rollouts on a pillar-free MuJoCo twin; replanning fault-tolerant controller
   assets/skydio_x2/ vendored from MuJoCo Menagerie (Apache-2.0, see its LICENSE)
-tests/              27 pytest tests (model, linearisation, controllers, estimator, metrics, rotor failure)
+tests/              33 pytest tests (model, linearisation, controllers, estimator, metrics, rotor failure, replanning)
 ```
 
 ## Honest limitations
@@ -296,7 +381,7 @@ tests/              27 pytest tests (model, linearisation, controllers, estimato
 ## Next steps
 - Nonlinear MPC (acados / CasADi), or iLQR linearised along the trajectory for aggressive flight.
 - Geometric SE(3) tracking controller (Lee et al.) as a fourth baseline. INDI for disturbance rejection, and incremental NDI (Sun et al.) as an alternative rotor-failure controller to compare with the LQR.
-- Rotor failure: drift-aware re-planning around obstacles after a failure, and identifying the yaw-damping coefficient from data instead of assuming it.
+- Rotor failure: make the emergency planner real-time (precomputed drift-primitive library or C++ rollouts), plan with a model that differs from the plant, and identify the yaw-damping coefficient from data instead of assuming it.
 - Fuse the mass estimate and the gust (external-force) estimate into the ESKF as extra states.
 - Rotor drag and ground effect in the plant. Sensor delays. Wind fields with Dryden turbulence.
 - Port the rate loop to C++ and run software-in-the-loop against PX4.
